@@ -1,0 +1,631 @@
+// This is your Prisma schema file,
+// learn more about it in the docs: https://pris.ly/d/prisma-schema
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ============================================
+// AUTHENTICATION & AUTHORIZATION
+// ============================================
+
+enum AdminRole {
+  SUPER_ADMIN
+  OPS_ADMIN
+  COMPLIANCE_ADMIN
+  RISK_ADMIN
+  FINANCE_ADMIN
+  SUPPORT_ADMIN
+}
+
+model Admin {
+  id           String    @id @default(uuid())
+  email        String    @unique
+  passwordHash String
+  role         AdminRole
+  fullName     String
+  isActive     Boolean   @default(true)
+  lastLoginAt  DateTime?
+  lastLoginIp  String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  sessions             AdminSession[]
+  auditLogs            AuditLog[]
+  notifications        Notification[]
+  internalNotes        InternalNote[]
+  withdrawalApprovals  Approval[]       @relation("WithdrawalApprover")
+  approvedWithdrawals  Withdrawal[]     @relation("Approver")
+  rejectedWithdrawals  Withdrawal[]     @relation("Rejector")
+  cancelledWithdrawals Withdrawal[]     @relation("Canceller")
+  createdCases         ComplianceCase[] @relation("CaseCreator")
+  assignedCases        ComplianceCase[] @relation("CaseAssignee")
+  tickets              SupportTicket[]  @relation("TicketAssignee")
+
+  @@index([email])
+  @@index([role])
+}
+
+model AdminSession {
+  id        String   @id @default(uuid())
+  adminId   String
+  token     String   @unique
+  ipAddress String
+  userAgent String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  admin Admin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId])
+  @@index([token])
+  @@index([expiresAt])
+}
+
+// ============================================
+// AUDIT LOG (IMMUTABLE)
+// ============================================
+
+enum AuditAction {
+  USER_LOCKED
+  USER_UNLOCKED
+  USER_WITHDRAWAL_FROZEN
+  USER_WITHDRAWAL_UNFROZEN
+  USER_PASSWORD_RESET
+  USER_LIMIT_CHANGED
+  KYC_APPROVED
+  KYC_REJECTED
+  KYC_DOCUMENT_REVIEWED
+  WITHDRAWAL_APPROVED
+  WITHDRAWAL_REJECTED
+  WITHDRAWAL_CANCELLED
+  MARKET_HALTED
+  MARKET_RESUMED
+  CIRCUIT_BREAKER_CONFIGURED
+  ORDER_CANCELLED
+  LEVERAGE_REDUCED
+  TRADING_MODE_CHANGED
+  ASSET_WITHDRAWAL_PAUSED
+  ASSET_WITHDRAWAL_RESUMED
+  CASE_ASSIGNED
+  CASE_RESOLVED
+  TICKET_ESCALATED
+  ADMIN_CREATED
+  ADMIN_UPDATED
+  ADMIN_DEACTIVATED
+  SETTINGS_UPDATED
+}
+
+model AuditLog {
+  id          String      @id @default(uuid())
+  adminId     String
+  adminRole   AdminRole
+  action      AuditAction
+  targetType  String // e.g., "User", "Order", "Withdrawal"
+  targetId    String?
+  beforeValue Json? // Snapshot before change
+  afterValue  Json? // Snapshot after change
+  reason      String? // Required for critical actions
+  ipAddress   String
+  metadata    Json? // Additional context
+  createdAt   DateTime    @default(now())
+
+  admin Admin @relation(fields: [adminId], references: [id])
+
+  @@index([adminId])
+  @@index([action])
+  @@index([targetType, targetId])
+  @@index([createdAt])
+}
+
+// ============================================
+// USERS & ACCOUNTS
+// ============================================
+
+enum UserStatus {
+  ACTIVE
+  LOCKED
+  SUSPENDED
+  CLOSED
+}
+
+enum KYCStatus {
+  PENDING
+  IN_REVIEW
+  APPROVED
+  REJECTED
+  EXPIRED
+}
+
+enum RiskLevel {
+  LOW
+  MEDIUM
+  HIGH
+  CRITICAL
+}
+
+model User {
+  id                 String     @id @default(uuid())
+  email              String     @unique
+  passwordHash       String
+  fullName           String?
+  status             UserStatus @default(ACTIVE)
+  kycStatus          KYCStatus  @default(PENDING)
+  riskLevel          RiskLevel  @default(LOW)
+  isWithdrawalFrozen Boolean    @default(false)
+  createdAt          DateTime   @default(now())
+  updatedAt          DateTime   @updatedAt
+
+  kycDocuments    KYCDocument[]
+  balances        Balance[]
+  sessions        UserSession[]
+  orders          Order[]
+  trades          Trade[]
+  withdrawals     Withdrawal[]
+  deposits        Deposit[]
+  riskFlags       RiskFlag[]
+  internalNotes   InternalNote[]
+  supportTickets  SupportTicket[]
+  complianceCases ComplianceCase[]
+  liquidations    Liquidation[]
+
+  @@index([email])
+  @@index([status])
+  @@index([kycStatus])
+  @@index([riskLevel])
+}
+
+model UserSession {
+  id        String   @id @default(uuid())
+  userId    String
+  token     String   @unique
+  ipAddress String
+  userAgent String?
+  expiresAt DateTime
+  createdAt DateTime @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([token])
+}
+
+model InternalNote {
+  id        String   @id @default(uuid())
+  userId    String
+  adminId   String
+  content   String
+  isPrivate Boolean  @default(false)
+  createdAt DateTime @default(now())
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  admin Admin @relation(fields: [adminId], references: [id])
+
+  @@index([userId])
+  @@index([adminId])
+  @@index([createdAt])
+}
+
+// ============================================
+// KYC & COMPLIANCE
+// ============================================
+
+model KYCDocument {
+  id              String    @id @default(uuid())
+  userId          String
+  documentType    String // "PASSPORT", "DRIVERS_LICENSE", "PROOF_OF_ADDRESS", etc.
+  fileUrl         String
+  status          KYCStatus @default(PENDING)
+  reviewedBy      String?
+  reviewedAt      DateTime?
+  rejectionReason String?
+  metadata        Json?
+  createdAt       DateTime  @default(now())
+  updatedAt       DateTime  @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([status])
+}
+
+model ComplianceCase {
+  id           String    @id @default(uuid())
+  userId       String
+  caseType     String // "AML", "FRAUD", "SUSPICIOUS_ACTIVITY", etc.
+  status       String    @default("OPEN") // "OPEN", "IN_PROGRESS", "RESOLVED", "CLOSED"
+  priority     String    @default("MEDIUM") // "LOW", "MEDIUM", "HIGH", "URGENT"
+  description  String
+  evidence     Json?
+  assignedToId String?
+  createdById  String
+  resolvedAt   DateTime?
+  resolution   String?
+  createdAt    DateTime  @default(now())
+  updatedAt    DateTime  @updatedAt
+
+  user       User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdBy  Admin  @relation("CaseCreator", fields: [createdById], references: [id])
+  assignedTo Admin? @relation("CaseAssignee", fields: [assignedToId], references: [id])
+
+  @@index([userId])
+  @@index([status])
+  @@index([assignedToId])
+}
+
+// ============================================
+// TRADING & MARKETS
+// ============================================
+
+enum MarketStatus {
+  ACTIVE
+  HALTED
+  CLOSED
+}
+
+model Market {
+  id                      String       @id @default(uuid())
+  symbol                  String       @unique // e.g., "BTC/USD"
+  baseAsset               String
+  quoteAsset              String
+  status                  MarketStatus @default(ACTIVE)
+  currentPrice            Decimal      @default(0)
+  priceChange24h          Decimal      @default(0)
+  volume24h               Decimal      @default(0)
+  spread                  Decimal      @default(0)
+  volatility              Decimal      @default(0)
+  circuitBreakerEnabled   Boolean      @default(false)
+  circuitBreakerThreshold Decimal?
+  haltedReason            String?
+  haltedAt                DateTime?
+  resumedAt               DateTime?
+  createdAt               DateTime     @default(now())
+  updatedAt               DateTime     @updatedAt
+
+  orders       Order[]
+  trades       Trade[]
+  liquidations Liquidation[]
+
+  @@index([symbol])
+  @@index([status])
+}
+
+model Order {
+  id             String    @id @default(uuid())
+  userId         String
+  marketId       String
+  type           String // "LIMIT", "MARKET", "STOP_LOSS", etc.
+  side           String // "BUY", "SELL"
+  status         String // "PENDING", "OPEN", "FILLED", "CANCELLED", "REJECTED"
+  price          Decimal?
+  quantity       Decimal
+  filledQuantity Decimal   @default(0)
+  fee            Decimal   @default(0)
+  feeAsset       String?
+  createdAt      DateTime  @default(now())
+  updatedAt      DateTime  @updatedAt
+  filledAt       DateTime?
+  cancelledAt    DateTime?
+  cancelledBy    String? // Admin ID if cancelled by admin
+  cancelReason   String?
+
+  user   User    @relation(fields: [userId], references: [id], onDelete: Cascade)
+  market Market  @relation(fields: [marketId], references: [id])
+  trades Trade[]
+
+  @@index([userId])
+  @@index([marketId])
+  @@index([status])
+  @@index([createdAt])
+}
+
+model Trade {
+  id         String   @id @default(uuid())
+  orderId    String
+  userId     String
+  marketId   String
+  side       String // "BUY", "SELL"
+  price      Decimal
+  quantity   Decimal
+  fee        Decimal
+  feeAsset   String
+  executedAt DateTime @default(now())
+
+  order  Order  @relation(fields: [orderId], references: [id], onDelete: Cascade)
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  market Market @relation(fields: [marketId], references: [id])
+
+  @@index([userId])
+  @@index([marketId])
+  @@index([orderId])
+  @@index([executedAt])
+}
+
+// ============================================
+// WALLETS & TRANSACTIONS
+// ============================================
+
+enum AssetStatus {
+  ACTIVE
+  DEPOSIT_ONLY
+  WITHDRAWAL_PAUSED
+  INACTIVE
+}
+
+model Asset {
+  id                   String      @id @default(uuid())
+  symbol               String      @unique // "BTC", "ETH", "USD"
+  name                 String
+  status               AssetStatus @default(ACTIVE)
+  network              String?
+  minDeposit           Decimal     @default(0)
+  maxDeposit           Decimal?
+  minWithdrawal        Decimal     @default(0)
+  maxWithdrawal        Decimal?
+  dailyWithdrawalLimit Decimal?
+  withdrawalFee        Decimal     @default(0)
+  pausedReason         String?
+  pausedAt             DateTime?
+  resumedAt            DateTime?
+  createdAt            DateTime    @default(now())
+  updatedAt            DateTime    @updatedAt
+
+  balances    Balance[]
+  deposits    Deposit[]
+  withdrawals Withdrawal[]
+
+  @@index([symbol])
+  @@index([status])
+}
+
+model Balance {
+  id        String   @id @default(uuid())
+  userId    String
+  assetId   String
+  available Decimal  @default(0)
+  locked    Decimal  @default(0)
+  updatedAt DateTime @updatedAt
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  asset Asset @relation(fields: [assetId], references: [id])
+
+  @@unique([userId, assetId])
+  @@index([userId])
+}
+
+enum TransactionStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+  CANCELLED
+  REJECTED
+}
+
+model Deposit {
+  id                    String            @id @default(uuid())
+  userId                String
+  assetId               String
+  amount                Decimal
+  txHash                String?           @unique
+  network               String?
+  status                TransactionStatus @default(PENDING)
+  confirmations         Int               @default(0)
+  requiredConfirmations Int               @default(1)
+  metadata              Json?
+  createdAt             DateTime          @default(now())
+  updatedAt             DateTime          @updatedAt
+  completedAt           DateTime?
+
+  user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
+  asset Asset @relation(fields: [assetId], references: [id])
+
+  @@index([userId])
+  @@index([assetId])
+  @@index([status])
+  @@index([txHash])
+  @@index([createdAt])
+}
+
+model Withdrawal {
+  id               String            @id @default(uuid())
+  userId           String
+  assetId          String
+  amount           Decimal
+  fee              Decimal
+  totalAmount      Decimal // amount + fee
+  address          String
+  network          String?
+  txHash           String?           @unique
+  status           TransactionStatus @default(PENDING)
+  requiresApproval Boolean           @default(true)
+  approvedById     String?
+  approvedAt       DateTime?
+  rejectedById     String?
+  rejectedAt       DateTime?
+  rejectionReason  String?
+  cancelledById    String?
+  cancelledAt      DateTime?
+  cancelReason     String?
+  metadata         Json?
+  createdAt        DateTime          @default(now())
+  updatedAt        DateTime          @updatedAt
+  completedAt      DateTime?
+
+  user        User       @relation(fields: [userId], references: [id], onDelete: Cascade)
+  asset       Asset      @relation(fields: [assetId], references: [id])
+  approvals   Approval[]
+  approvedBy  Admin?     @relation("Approver", fields: [approvedById], references: [id])
+  rejectedBy  Admin?     @relation("Rejector", fields: [rejectedById], references: [id])
+  cancelledBy Admin?     @relation("Canceller", fields: [cancelledById], references: [id])
+
+  @@index([userId])
+  @@index([assetId])
+  @@index([status])
+  @@index([txHash])
+  @@index([createdAt])
+  @@index([requiresApproval])
+}
+
+// Two-person approval for critical actions
+model Approval {
+  id           String   @id @default(uuid())
+  withdrawalId String
+  adminId      String
+  approved     Boolean
+  reason       String?
+  createdAt    DateTime @default(now())
+
+  withdrawal Withdrawal @relation(fields: [withdrawalId], references: [id], onDelete: Cascade)
+  admin      Admin      @relation("WithdrawalApprover", fields: [adminId], references: [id])
+
+  @@unique([withdrawalId, adminId])
+  @@index([withdrawalId])
+}
+
+// ============================================
+// RISK MANAGEMENT
+// ============================================
+
+model RiskFlag {
+  id          String    @id @default(uuid())
+  userId      String
+  flagType    String // "FRAUD", "AML", "UNUSUAL_ACTIVITY", "HIGH_VOLUME", etc.
+  severity    RiskLevel
+  description String
+  metadata    Json?
+  isResolved  Boolean   @default(false)
+  resolvedAt  DateTime?
+  createdAt   DateTime  @default(now())
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
+  @@index([severity])
+  @@index([isResolved])
+}
+
+model Liquidation {
+  id               String   @id @default(uuid())
+  userId           String
+  marketId         String
+  positionSize     Decimal
+  liquidationPrice Decimal
+  liquidatedAt     DateTime @default(now())
+  metadata         Json?
+
+  user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  market Market @relation(fields: [marketId], references: [id])
+
+  @@index([userId])
+  @@index([marketId])
+  @@index([liquidatedAt])
+}
+
+// ============================================
+// SUPPORT
+// ============================================
+
+enum TicketStatus {
+  OPEN
+  IN_PROGRESS
+  WAITING_USER
+  RESOLVED
+  CLOSED
+}
+
+enum TicketPriority {
+  LOW
+  MEDIUM
+  HIGH
+  URGENT
+}
+
+model SupportTicket {
+  id           String         @id @default(uuid())
+  userId       String
+  subject      String
+  description  String
+  status       TicketStatus   @default(OPEN)
+  priority     TicketPriority @default(MEDIUM)
+  assignedToId String?
+  escalated    Boolean        @default(false)
+  escalatedAt  DateTime?
+  resolvedAt   DateTime?
+  createdAt    DateTime       @default(now())
+  updatedAt    DateTime       @updatedAt
+
+  user       User   @relation(fields: [userId], references: [id], onDelete: Cascade)
+  assignedTo Admin? @relation("TicketAssignee", fields: [assignedToId], references: [id])
+
+  @@index([userId])
+  @@index([status])
+  @@index([assignedToId])
+  @@index([createdAt])
+}
+
+// ============================================
+// NOTIFICATIONS
+// ============================================
+
+enum NotificationType {
+  SYSTEM_ALERT
+  WITHDRAWAL_PENDING
+  KYC_REVIEW_NEEDED
+  RISK_ALERT
+  SUPPORT_TICKET
+  COMPLIANCE_ALERT
+  MARKET_HALTED
+  HIGH_ERROR_RATE
+  LIQUIDATION
+}
+
+enum NotificationSeverity {
+  INFO
+  WARNING
+  ERROR
+  CRITICAL
+}
+
+model Notification {
+  id          String               @id @default(uuid())
+  adminId     String
+  type        NotificationType
+  severity    NotificationSeverity @default(INFO)
+  title       String
+  message     String
+  read        Boolean              @default(false)
+  dismissed   Boolean              @default(false)
+  metadata    Json? // Additional context (e.g., userId, orderId, etc.)
+  readAt      DateTime?
+  dismissedAt DateTime?
+  createdAt   DateTime             @default(now())
+
+  admin Admin @relation(fields: [adminId], references: [id], onDelete: Cascade)
+
+  @@index([adminId])
+  @@index([read])
+  @@index([dismissed])
+  @@index([type])
+  @@index([createdAt])
+}
+
+// ============================================
+// SYSTEM SETTINGS
+// ============================================
+
+model SystemSetting {
+  id        String   @id @default(uuid())
+  key       String   @unique
+  value     Json
+  updatedBy String?
+  updatedAt DateTime @updatedAt
+  createdAt DateTime @default(now())
+
+  @@index([key])
+}
